@@ -141,3 +141,26 @@ The coordinator process also runs in this scenario, co-located with the DP rank 
 </figure>
 
 In the above diagram, each of the dotted boxes corresponds to a separate launch of `vllm serve` - these could be separate Kubernetes pods, for example.
+
+### Replace a serving rank during fault recovery
+
+On backends that support live rank replacement, first recover the surviving
+ranks using fault-tolerant scale-down. After losing rank 0, the next external
+scale-up can replace another rank while restoring the original DP size.
+
+For example, with serving ranks 1, 2 and 3, send the same
+`POST /scale_elastic_ep` request to all three serving endpoints.
+
+```json
+{"new_data_parallel_size": 4, "replace_dp_ranks": [1], "drain_timeout": 120}
+```
+
+Launch replacement ranks 0 and 1 with `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`.
+Use the current recovery master address and DP RPC port for their initial
+handshake. The returning rank 0 advertises the new coordinator address.
+
+The old rank 1 serves during preparation. Once the target ranks are ready,
+it stops accepting new requests and waits up to `drain_timeout` seconds for
+local requests to finish. The switch aborts any requests still on that rank.
+Update the external load balancer to use the new endpoints after the scale
+request completes. The retired API process can then be stopped externally.

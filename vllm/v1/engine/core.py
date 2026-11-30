@@ -2602,7 +2602,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 if state.commit_requested or not state.is_ready_for_switch():
                     state.progress()
                 if state.is_complete():
-                    if state.worker_type == "removing":
+                    if state.worker_type in ("removing", "retiring"):
                         raise SystemExit
                     if (
                         state.worker_type == "new"
@@ -2734,6 +2734,9 @@ class DPEngineCoreProc(EngineCoreProc):
             reconfig_request.new_data_parallel_rank
             == ReconfigureRankType.SHUTDOWN_CURRENT_RANK
         )
+        replacing_local_rank = self.vllm_config.parallel_config.data_parallel_rank in (
+            reconfig_request.replace_dp_ranks or ()
+        )
 
         if self.eep_scaling_state is not None:
             raise RuntimeError("Elastic EP reconfiguration is already active")
@@ -2743,7 +2746,13 @@ class DPEngineCoreProc(EngineCoreProc):
             engine_core=self,
             vllm_config=self.vllm_config,
             new_parallel_config=new_parallel_config,
-            worker_type="removing" if is_shutdown else "existing",
+            worker_type=(
+                "removing"
+                if is_shutdown
+                else "retiring"
+                if replacing_local_rank
+                else "existing"
+            ),
             scale_type="scale_down" if is_scale_down else "scale_up",
             reconfig_request=reconfig_request,
         )

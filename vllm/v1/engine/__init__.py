@@ -350,6 +350,7 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     operation_id: str = ""
     existing_dp_ranks: list[int] | None = None
     data_parallel_master_rank: int = 0
+    replace_dp_ranks: list[int] | None = None
 
 
 class ReconfigureRankType(enum.IntEnum):

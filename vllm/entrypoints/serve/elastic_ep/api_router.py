@@ -43,6 +43,7 @@ async def scale_elastic_ep(raw_request: Request):
 
     new_data_parallel_size = body.get("new_data_parallel_size")
     drain_timeout = body.get("drain_timeout", 120)  # Default 2 minutes
+    replace_dp_ranks = body.get("replace_dp_ranks")
 
     if new_data_parallel_size is None:
         raise HTTPException(
@@ -60,9 +61,27 @@ async def scale_elastic_ep(raw_request: Request):
             status_code=400, detail="drain_timeout must be a positive integer"
         )
 
+    if replace_dp_ranks is not None and (
+        not isinstance(replace_dp_ranks, list)
+        or not replace_dp_ranks
+        or any(type(rank) is not int or rank < 0 for rank in replace_dp_ranks)
+        or len(set(replace_dp_ranks)) != len(replace_dp_ranks)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="replace_dp_ranks must be a non-empty list of distinct rank IDs",
+        )
+
     client = engine_client(raw_request)
     try:
-        await client.scale_elastic_ep(new_data_parallel_size, drain_timeout)
+        if replace_dp_ranks is None:
+            await client.scale_elastic_ep(new_data_parallel_size, drain_timeout)
+        else:
+            await client.scale_elastic_ep(
+                new_data_parallel_size,
+                drain_timeout,
+                replace_dp_ranks=replace_dp_ranks,
+            )
         return JSONResponse(
             {
                 "message": f"Scaled to {new_data_parallel_size} data parallel engines",

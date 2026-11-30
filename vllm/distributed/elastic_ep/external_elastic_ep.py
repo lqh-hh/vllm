@@ -328,6 +328,18 @@ class _PreparedExternalElasticEPScale:
     scale_up: bool
     handshake_server: ExternalElasticEPScaleUpHandshakeServer | None
 
+    @property
+    def serving_ranks(self) -> list[int]:
+        retained = self.bootstrap.existing_dp_ranks
+        if retained is None:
+            return list(range(self.cur_data_parallel_size))
+        return retained + (self.bootstrap.replace_dp_ranks or [])
+
+    def retires_rank(self, rank: int) -> bool:
+        return rank in (self.bootstrap.replace_dp_ranks or ()) or (
+            not self.scale_up and rank >= self.bootstrap.new_data_parallel_size
+        )
+
 
 class ExternalElasticEPScaleCoordinator:
     def __init__(self, client: "DPAsyncMPClient") -> None:
@@ -647,6 +659,7 @@ class ExternalElasticEPScaleCoordinator:
         cur_data_parallel_size: int,
         new_data_parallel_size: int,
         existing_dp_ranks: list[int],
+        replace_dp_ranks: list[int] | None = None,
     ) -> tuple[str, ReconfigureDistributedRequest]:
         from vllm.utils.network_utils import get_open_ports_list
 
@@ -676,6 +689,7 @@ class ExternalElasticEPScaleCoordinator:
             operation_id=epoch,
             existing_dp_ranks=existing_dp_ranks,
             data_parallel_master_rank=parallel_config._data_parallel_master_rank,
+            replace_dp_ranks=replace_dp_ranks,
         )
 
         bootstrap_key = self.key(epoch, "bootstrap")
@@ -761,17 +775,15 @@ class ExternalElasticEPScaleCoordinator:
         control_store: Any,
         reconfig_store: Any,
         epoch: str,
-        bootstrap: ReconfigureDistributedRequest,
         dp_rank: int,
-        scale_up: bool,
+        retiring: bool,
         timeout_s: float = 600,
     ) -> None:
         """Wait until this rank's EngineCore finishes the scale transition."""
-        if not scale_up and dp_rank >= bootstrap.new_data_parallel_size:
+        if retiring:
             wait_key = self.key(epoch, "shutdown_complete", dp_rank)
             timeout_msg = (
-                "Timed out waiting for local external Elastic EP scale-down "
-                "shutdown to finish."
+                "Timed out waiting for local external Elastic EP rank shutdown."
             )
         else:
             wait_key = self.key(epoch, "old_rank_finished", dp_rank)
@@ -803,22 +815,17 @@ class ExternalElasticEPScaleCoordinator:
         prepared: _PreparedExternalElasticEPScale,
         timeout_s: float = 600,
     ) -> None:
-        bootstrap = prepared.bootstrap
         keys = [
             self.key(
                 prepared.epoch,
                 (
                     "shutdown_complete"
-                    if not prepared.scale_up
-                    and rank >= bootstrap.new_data_parallel_size
+                    if prepared.retires_rank(rank)
                     else "old_rank_finished"
                 ),
                 rank,
             )
-            for rank in (
-                bootstrap.existing_dp_ranks
-                or list(range(prepared.cur_data_parallel_size))
-            )
+            for rank in prepared.serving_ranks
         ]
         loop = asyncio.get_running_loop()
         start = loop.time()
@@ -881,10 +888,7 @@ class ExternalElasticEPScaleCoordinator:
         )
         keys = [
             self.key(prepared.epoch, "commit_ready", rank)
-            for rank in (
-                prepared.bootstrap.existing_dp_ranks
-                or list(range(prepared.cur_data_parallel_size))
-            )
+            for rank in prepared.serving_ranks
         ]
 
         def is_ready() -> bool:
@@ -908,13 +912,17 @@ class ExternalElasticEPScaleCoordinator:
         new_data_parallel_size: int,
         *,
         existing_dp_ranks: list[int] | None = None,
+        replace_dp_ranks: list[int] | None = None,
     ) -> None:
         from vllm.distributed.utils import get_cached_tcp_store_client
+        from vllm.platforms import current_platform
 
+        replace_dp_ranks = sorted(replace_dp_ranks) if replace_dp_ranks else None
         if self.prepared_scale is not None:
             if (
                 self.prepared_scale.bootstrap.new_data_parallel_size
                 == new_data_parallel_size
+                and self.prepared_scale.bootstrap.replace_dp_ranks == replace_dp_ranks
             ):
                 return
             raise RuntimeError("External Elastic EP scaling is already prepared.")
@@ -926,6 +934,31 @@ class ExternalElasticEPScaleCoordinator:
             if existing_dp_ranks is None
             else sorted(existing_dp_ranks)
         )
+        if replace_dp_ranks:
+            baseline_dp_size = self.client.frontend_sentinel.baseline_dp_size
+            replaced = set(replace_dp_ranks)
+            if (
+                not parallel_config.enable_fault_tolerance
+                or not parallel_config.data_parallel_external_lb
+                or 0 in existing_dp_ranks
+                or not cur_data_parallel_size < new_data_parallel_size
+                or new_data_parallel_size != baseline_dp_size
+                or len(replaced) != len(replace_dp_ranks)
+                or not replaced < set(existing_dp_ranks)
+            ):
+                raise ValueError(
+                    "Rank replacement requires restoring the original DP size "
+                    "after losing rank 0 and retaining at least one serving rank."
+                )
+            if not current_platform.supports_elastic_ep_rank_replacement(
+                self.client.vllm_config
+            ):
+                raise ValueError(
+                    "This backend does not support Elastic EP rank replacement."
+                )
+            existing_dp_ranks = [
+                rank for rank in existing_dp_ranks if rank not in replaced
+            ]
         if (
             new_data_parallel_size < cur_data_parallel_size
             and existing_dp_ranks != list(range(cur_data_parallel_size))
@@ -942,6 +975,7 @@ class ExternalElasticEPScaleCoordinator:
                 f"survivors={existing_dp_ranks}, target_size={new_data_parallel_size}"
             )
         scale_up = new_data_parallel_size > cur_data_parallel_size
+        retiring = dp_rank in (replace_dp_ranks or ())
         if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
             raise ValueError(
                 f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
@@ -975,6 +1009,7 @@ class ExternalElasticEPScaleCoordinator:
                     cur_data_parallel_size,
                     new_data_parallel_size,
                     existing_dp_ranks,
+                    replace_dp_ranks,
                 )
                 control_store.set(
                     self.key(epoch, "num_redundant_experts"),
@@ -998,9 +1033,12 @@ class ExternalElasticEPScaleCoordinator:
 
             assert epoch is not None
             assert bootstrap is not None
-            if bootstrap.existing_dp_ranks != existing_dp_ranks:
+            if (
+                bootstrap.existing_dp_ranks != existing_dp_ranks
+                or bootstrap.replace_dp_ranks != replace_dp_ranks
+            ):
                 raise ValueError(
-                    "External scale-up frontends disagree on surviving ranks"
+                    "External scale-up frontends disagree on rank membership"
                 )
             self.active_epoch = epoch
             self.active_reconfig_store = (
@@ -1040,7 +1078,7 @@ class ExternalElasticEPScaleCoordinator:
                     "reinitialize_distributed", reconfig_request
                 )
 
-            if scale_up and 0 not in existing_dp_ranks:
+            if scale_up and 0 not in existing_dp_ranks and not retiring:
                 # Start target-group preparation first: the new rank must join
                 # that group before it can subscribe to its coordinator.
                 await self.reconnect_dp_coordinator(*addresses)
@@ -1101,9 +1139,7 @@ class ExternalElasticEPScaleCoordinator:
             self.client.vllm_config.parallel_config._data_parallel_master_rank
         )
         master_changed = old_master_rank != bootstrap.data_parallel_master_rank
-        remaining = prepared.scale_up or (
-            prepared.dp_rank < bootstrap.new_data_parallel_size
-        )
+        remaining = not prepared.retires_rank(prepared.dp_rank)
         try:
             await self._wait_for_commit_ready(prepared)
             for store in (prepared.control_store, prepared.reconfig_store):
@@ -1114,7 +1150,7 @@ class ExternalElasticEPScaleCoordinator:
                 mode=self.client._eep_commit_pause_mode() if remaining else "abort",
                 clear_cache=False,
             )
-            if remaining:
+            if remaining or bootstrap.replace_dp_ranks:
                 await self.client.call_utility_async("commit_prepared_elastic_ep")
             else:
                 reconfig_request = msgspec.structs.replace(
@@ -1129,9 +1165,8 @@ class ExternalElasticEPScaleCoordinator:
                 prepared.control_store,
                 prepared.reconfig_store,
                 prepared.epoch,
-                bootstrap,
                 prepared.dp_rank,
-                prepared.scale_up,
+                not remaining,
             )
             if prepared.dp_rank == old_master_rank:
                 await self._wait_for_all_old_ranks(prepared)

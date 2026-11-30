@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-WorkerType = Literal["existing", "new", "removing"]
+WorkerType = Literal["existing", "new", "removing", "retiring"]
 
 
 class ScaleUpExistingEngineState(enum.IntEnum):
@@ -173,7 +173,11 @@ class ElasticEPScalingState:
         if state == ScaleUpExistingEngineState.PREPARE:
             if not self._prepare_workers():
                 return False
-            self.state = ScaleUpExistingEngineState.SYNC_KV_CACHE_MEMORY_SIZE
+            self.state = (
+                ScaleUpExistingEngineState.COMMIT_SCALE_UP
+                if self.worker_type == "retiring"
+                else ScaleUpExistingEngineState.SYNC_KV_CACHE_MEMORY_SIZE
+            )
             return True
 
         elif state == ScaleUpExistingEngineState.SYNC_KV_CACHE_MEMORY_SIZE:
@@ -186,6 +190,10 @@ class ElasticEPScalingState:
         elif state == ScaleUpExistingEngineState.COMMIT_SCALE_UP:
             if not self.commit_requested:
                 return False
+            if self.worker_type == "retiring":
+                self._send_shutdown_complete()
+                self.state = ScaleUpExistingEngineState.COMPLETE
+                return True
             self._commit_new_dp_group()
             self._collective_rpc("elastic_ep_execute", args=("commit_scale_up", True))
             self.state = ScaleUpExistingEngineState.COMPLETE
@@ -277,22 +285,7 @@ class ElasticEPScalingState:
         if state == ScaleDownRemovingEngineState.PREPARE:
             assert self.old_dp_group.rank() > 0
             self._commit_scale_down(removing=True)
-            external_lb = self.vllm_config.parallel_config.data_parallel_external_lb
-            if external_lb:
-                # Preserve completion delivery: client cleanup on exit must not
-                # cancel the receiver before it records the notification.
-                parallel_config = self.new_parallel_config
-                store = get_cached_tcp_store_client(
-                    parallel_config.data_parallel_master_ip,
-                    parallel_config._coord_store_port,
-                )
-                key = ExternalElasticEPScaleCoordinator.key
-                epoch = store.get(key("current_epoch")).decode()
-            self.engine_core._eep_send_engine_core_notification(
-                EEPNotificationType.SHUTDOWN_COMPLETE
-            )
-            if external_lb:
-                store.wait([key(epoch, "shutdown_complete", self.engine_core.dp_rank)])
+            self._send_shutdown_complete()
             self.state = ScaleDownRemovingEngineState.COMPLETE
             return True
 
@@ -301,10 +294,25 @@ class ElasticEPScalingState:
             return True
 
     def is_ready_for_switch(self) -> bool:
-        return self.worker_type == "existing" and (
+        return self.worker_type in ("existing", "retiring") and (
             self.state is ScaleUpExistingEngineState.COMMIT_SCALE_UP
             or self.state is ScaleDownRemainingEngineState.COMMIT_SCALE_DOWN
         )
+
+    def _send_shutdown_complete(self) -> None:
+        self.engine_core._eep_send_engine_core_notification(
+            EEPNotificationType.SHUTDOWN_COMPLETE
+        )
+        if self.vllm_config.parallel_config.data_parallel_external_lb:
+            # Wait for the frontend to persist the notification before exit.
+            parallel = self.new_parallel_config
+            store = get_cached_tcp_store_client(
+                parallel.data_parallel_master_ip, parallel._coord_store_port
+            )
+            key = ExternalElasticEPScaleCoordinator.key
+            epoch = store.get(key("current_epoch")).decode()
+            rank = self.vllm_config.parallel_config.data_parallel_rank
+            store.wait([key(epoch, "shutdown_complete", rank)])
 
     @property
     def ready_key(self) -> str:
@@ -353,6 +361,8 @@ class ElasticEPScalingState:
 
     def _prepare_workers(self) -> bool:
         assert self.old_dp_group is not None
+        if self.worker_type == "retiring":
+            raise NotImplementedError("The backend must coordinate retiring workers")
         if not self._ensure_new_dp_group():
             return False
         if not self._execute_async(

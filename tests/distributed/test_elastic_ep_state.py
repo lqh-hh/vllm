@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from torch.distributed import TCPStore
+from torch.distributed import HashStore, TCPStore
 
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed import utils as distributed_utils
@@ -19,6 +19,7 @@ from vllm.distributed.elastic_ep.elastic_state import (
 )
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    _PreparedExternalElasticEPScale,
 )
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.engine import ReconfigureDistributedRequest
@@ -78,6 +79,47 @@ def test_sparse_scale_down_rejected_before_bootstrap():
     coordinator.client.call_utility_async.assert_not_called()
 
 
+def test_replacement_commit_waits_for_retiring_frontend():
+    checked: Queue[list[str]] = Queue()
+
+    class CommitStore(HashStore):
+        def check(self, keys):
+            if keys and "commit_ready" in keys[0]:
+                checked.put(keys)
+            return super().check(keys)
+
+    store = CommitStore()
+    bootstrap = ReconfigureDistributedRequest(
+        new_data_parallel_size=4,
+        new_data_parallel_rank=2,
+        new_data_parallel_rank_local=-1,
+        new_data_parallel_master_ip="127.0.0.1",
+        new_data_parallel_master_port=1,
+        new_data_parallel_master_port_list=[],
+        coord_store_port=2,
+        existing_dp_ranks=[2, 3],
+        replace_dp_ranks=[1],
+    )
+    prepared = _PreparedExternalElasticEPScale(
+        store, store, "replace-1", bootstrap, 2, 3, 128, True, None
+    )
+    coordinator = _scale_coordinator()
+    key = coordinator.key
+
+    async def run():
+        store.set(key(prepared.epoch, "commit_ready", 3), b"1")
+        task = asyncio.create_task(coordinator._wait_for_commit_ready(prepared))
+        observed = await asyncio.to_thread(checked.get, timeout=5)
+        assert set(observed) == {
+            key(prepared.epoch, "commit_ready", rank) for rank in (1, 2, 3)
+        }
+        assert not task.done()
+        store.set(key(prepared.epoch, "commit_ready", 1), b"1")
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(run())
+
+
 @pytest.mark.asyncio
 async def test_frontend_ft_without_elastic_ep_reports_failure_and_retry():
     client = MagicMock(
@@ -118,6 +160,7 @@ def _commit_state_after_fault():
     sentinel._dead_dp_ranks = {2}
 
     state = object.__new__(ElasticEPScalingState)
+    state.worker_type = "existing"
     state.engine_core_ref = lambda: engine
     state.vllm_config = engine.vllm_config
     state.old_dp_group = object()

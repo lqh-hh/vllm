@@ -1311,17 +1311,32 @@ class AsyncLLM(EngineClient):
             raise
 
     async def scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int = 300,
+        *,
+        replace_dp_ranks: list[int] | None = None,
     ):
         """Scale the elastic EP data parallel size."""
         async with self.engine_core.frontend_sentinel.lock:
-            await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
+            await self._scale_elastic_ep(
+                new_data_parallel_size, drain_timeout, replace_dp_ranks
+            )
 
     async def _scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int,
+        replace_dp_ranks: list[int] | None = None,
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = parallel_config.data_parallel_size
+        if replace_dp_ranks is not None and (
+            not parallel_config.enable_fault_tolerance
+            or not parallel_config.data_parallel_external_lb
+            or new_data_parallel_size <= old_data_parallel_size
+        ):
+            raise ValueError("Rank replacement requires an external fault scale-up.")
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",
@@ -1329,7 +1344,12 @@ class AsyncLLM(EngineClient):
             )
             return
 
-        await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
+        if replace_dp_ranks is None:
+            await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
+        else:
+            await self.engine_core.prepare_elastic_ep(
+                new_data_parallel_size, replace_dp_ranks=replace_dp_ranks
+            )
 
         # recreate stat loggers
         if new_data_parallel_size > old_data_parallel_size and self.log_stats:
@@ -1349,10 +1369,20 @@ class AsyncLLM(EngineClient):
             self.logger_manager.log_engine_initialized()
 
         set_scaling_elastic_ep(True)
-        if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
+        replacing_local_rank = parallel_config.data_parallel_rank in (
+            replace_dp_ranks or ()
+        )
+        if replacing_local_rank:
+            # The target workers are ready. Let local streams finish while the
+            # old topology still steps. Commit aborts requests left past the deadline.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + drain_timeout
+            while self.get_num_unfinished_requests() and loop.time() < deadline:
+                await asyncio.sleep(0.1)
+        elif replace_dp_ranks is None and envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
             await self._drain_requests_for_elastic_ep(drain_timeout)
 
-        rank_will_retire = (
+        rank_will_retire = replacing_local_rank or (
             parallel_config.data_parallel_external_lb
             and new_data_parallel_size < old_data_parallel_size
             and parallel_config.data_parallel_rank >= new_data_parallel_size

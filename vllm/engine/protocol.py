@@ -278,7 +278,11 @@ class EngineClient(ABC):
         ...
 
     async def scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int = 300,
+        *,
+        replace_dp_ranks: list[int] | None = None,
     ) -> None:
         """Scale the engine."""
         raise NotImplementedError

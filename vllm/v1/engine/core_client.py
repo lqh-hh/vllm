@@ -277,6 +277,8 @@ class EngineCoreClient(ABC):
         self,
         new_data_parallel_size: int,
         existing_dp_ranks: list[int] | None = None,
+        *,
+        replace_dp_ranks: list[int] | None = None,
     ) -> None:
         raise NotImplementedError
 
@@ -1710,6 +1712,8 @@ class DPAsyncMPClient(AsyncMPClient):
         self,
         new_data_parallel_size: int,
         existing_dp_ranks: list[int] | None = None,
+        *,
+        replace_dp_ranks: list[int] | None = None,
     ) -> None:
         cur_data_parallel_size = self.vllm_config.parallel_config.data_parallel_size
 
@@ -1726,6 +1730,7 @@ class DPAsyncMPClient(AsyncMPClient):
                 if existing_dp_ranks is None
                 else existing_dp_ranks
             ),
+            replace_dp_ranks=replace_dp_ranks,
         )
 
     async def commit_elastic_ep(self) -> None:

@@ -135,6 +135,11 @@ class DeviceCapability(NamedTuple):
 
 
 class Platform:
+    @classmethod
+    def supports_elastic_ep_rank_replacement(cls, vllm_config: "VllmConfig") -> bool:
+        """Whether the backend can prepare replacement ranks while serving."""
+        return False
+
     _enum: PlatformEnum
     device_name: str
     device_type: str
