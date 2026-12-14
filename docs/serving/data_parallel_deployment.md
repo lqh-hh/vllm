@@ -145,21 +145,24 @@ In the above diagram, each of the dotted boxes corresponds to a separate launch 
 ### Replace a serving rank during fault recovery
 
 On backends that support live rank replacement, first recover the surviving
-ranks using fault-tolerant scale-down. After losing rank 0, the next external
-scale-up can replace another rank while restoring the original DP size.
+ranks using fault-tolerant scale-down. When restoring the original DP size,
+you can replace any serving rank, including rank 0. Keep at least one serving
+rank in the target topology to supply model weights during preparation.
 
-For example, with serving ranks 1, 2 and 3, send the same
+For example, after losing rank 2, send the same
 `POST /scale_elastic_ep` request to all three serving endpoints.
 
 ```json
-{"new_data_parallel_size": 4, "replace_dp_ranks": [1], "drain_timeout": 120}
+{"new_data_parallel_size": 4, "replace_dp_ranks": [3], "drain_timeout": 120}
 ```
 
-Launch replacement ranks 0 and 1 with `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`.
+Launch new ranks 2 and 3 with `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`.
 Use the current recovery master address and DP RPC port for their initial
-handshake. The returning rank 0 advertises the new coordinator address.
+handshake. Give the new rank 3 a separate API port if it runs on the same host
+as the retiring process. If rank 0 is returning or being replaced, the new
+rank 0 advertises the new coordinator address.
 
-The old rank 1 serves during preparation. Once the target ranks are ready,
+The old rank 3 serves during preparation. Once the target ranks are ready,
 it stops accepting new requests and waits up to `drain_timeout` seconds for
 local requests to finish. The switch aborts any requests still on that rank.
 Update the external load balancer to use the new endpoints after the scale

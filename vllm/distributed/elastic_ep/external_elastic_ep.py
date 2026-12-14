@@ -940,7 +940,6 @@ class ExternalElasticEPScaleCoordinator:
             if (
                 not parallel_config.enable_fault_tolerance
                 or not parallel_config.data_parallel_external_lb
-                or 0 in existing_dp_ranks
                 or not cur_data_parallel_size < new_data_parallel_size
                 or new_data_parallel_size != baseline_dp_size
                 or len(replaced) != len(replace_dp_ranks)
@@ -948,7 +947,7 @@ class ExternalElasticEPScaleCoordinator:
             ):
                 raise ValueError(
                     "Rank replacement requires restoring the original DP size "
-                    "after losing rank 0 and retaining at least one serving rank."
+                    "after a fault and retaining at least one serving rank."
                 )
             if not current_platform.supports_elastic_ep_rank_replacement(
                 self.client.vllm_config
@@ -976,6 +975,7 @@ class ExternalElasticEPScaleCoordinator:
             )
         scale_up = new_data_parallel_size > cur_data_parallel_size
         retiring = dp_rank in (replace_dp_ranks or ())
+        recreate_coordinator = scale_up and 0 not in existing_dp_ranks
         if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
             raise ValueError(
                 f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
@@ -1047,7 +1047,7 @@ class ExternalElasticEPScaleCoordinator:
             )
             reconfig_store = await asyncio.to_thread(self._get_reconfig_store)
             assert reconfig_store is not None
-            if scale_up and 0 not in existing_dp_ranks:
+            if recreate_coordinator:
                 address_key = self.key(epoch, "dp_coordinator")
                 await asyncio.to_thread(
                     reconfig_store.wait, [address_key], timedelta(seconds=300)
@@ -1078,7 +1078,7 @@ class ExternalElasticEPScaleCoordinator:
                     "reinitialize_distributed", reconfig_request
                 )
 
-            if scale_up and 0 not in existing_dp_ranks and not retiring:
+            if recreate_coordinator and not retiring:
                 # Start target-group preparation first: the new rank must join
                 # that group before it can subscribe to its coordinator.
                 await self.reconnect_dp_coordinator(*addresses)
@@ -1138,7 +1138,11 @@ class ExternalElasticEPScaleCoordinator:
         old_master_rank = (
             self.client.vllm_config.parallel_config._data_parallel_master_rank
         )
-        master_changed = old_master_rank != bootstrap.data_parallel_master_rank
+        # The replacement can inherit the master rank without its coordinator.
+        master_changed = (
+            old_master_rank != bootstrap.data_parallel_master_rank
+            or old_master_rank in (bootstrap.replace_dp_ranks or ())
+        )
         remaining = not prepared.retires_rank(prepared.dp_rank)
         try:
             await self._wait_for_commit_ready(prepared)
