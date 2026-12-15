@@ -670,6 +670,13 @@ class NixlEplbCommunicator(EplbCommunicator):
             self._expert_to_src_row = None
             self._layer_idx = None
 
+    def disconnect_ranks(self, ranks: Sequence[int]) -> None:
+        for rank in ranks:
+            if (agent_name := self._remote_agents.get(rank)) is not None:
+                self._nixl_wrapper.remove_remote_agent(agent_name)
+                del self._remote_agents[rank]
+                self._remote_send_meta.pop(rank, None)
+
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
             for local_h, remote_h, xfer_h in self._xfer_entries:

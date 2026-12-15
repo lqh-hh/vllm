@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,7 @@ from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
     stateless_init_torch_distributed_process_group,
 )
+from vllm.distributed.eplb.eplb_communicator import NixlEplbCommunicator
 from vllm.distributed.utils import (
     allocate_group_ports,
     enter_steady_state,
@@ -26,6 +28,7 @@ from vllm.distributed.utils import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.serial_utils import run_method
@@ -105,6 +108,13 @@ class WorkerSentinel:
             raise ValueError("Fault tolerance does not support MoE draft models yet.")
         if worker.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError("Fault tolerance does not support PCP yet.")
+        self._eplb_cleanup_threads: list[threading.Thread] = []
+
+    def wait_for_eplb_cleanup(self) -> None:
+        """Finish all prior scale-downs before reusing EPLB rank slots."""
+        for thread in self._eplb_cleanup_threads:
+            thread.join()
+        self._eplb_cleanup_threads.clear()
 
     @torch.inference_mode()
     def handle_command(self, ft_request: FaultToleranceRequest):
@@ -202,6 +212,27 @@ class WorkerSentinel:
         # group reinit; placement is fixed by the redistribution below.
         model_runner.eep_eplb_suppressed = True
         self.retry(ft_request)
+        if self.worker.parallel_config.enable_elastic_ep:
+            eplb_state = model_runner.eplb_state
+            async_worker = eplb_state.async_worker
+
+            def disconnect_eplb_peers() -> None:
+                device = self.worker.device
+                assert device is not None
+                current_platform.set_device(device)
+                eplb_state.stop_async_loop()
+                # stop_async_loop can time out with a transfer still in flight.
+                if async_worker is not None:
+                    async_worker.join()
+                for ms in eplb_state.model_states.values():
+                    if isinstance(ms.communicator, NixlEplbCommunicator):
+                        ms.communicator.disconnect_ranks(sorted(dead_ep_ranks))
+
+            cleanup_thread = threading.Thread(
+                target=disconnect_eplb_peers, name="FTEplbCleanup", daemon=True
+            )
+            cleanup_thread.start()
+            self._eplb_cleanup_threads.append(cleanup_thread)
 
         if self.worker.parallel_config.all2all_backend == "nixl_ep":
             get_ep_all2all_manager().disconnect_failed_ranks(sorted(dead_ep_ranks))
