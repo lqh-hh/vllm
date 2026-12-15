@@ -106,6 +106,7 @@ class WorkerSentinel:
         if worker.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError("Fault tolerance does not support PCP yet.")
 
+    @torch.inference_mode()
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""
         with set_current_vllm_config(self.worker.vllm_config):
@@ -201,6 +202,9 @@ class WorkerSentinel:
         # group reinit; placement is fixed by the redistribution below.
         model_runner.eep_eplb_suppressed = True
         self.retry(ft_request)
+
+        if self.worker.parallel_config.all2all_backend == "nixl_ep":
+            get_ep_all2all_manager().disconnect_failed_ranks(sorted(dead_ep_ranks))
 
         self._redistribute_experts(dead_ep_ranks)
 
